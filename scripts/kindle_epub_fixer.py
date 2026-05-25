@@ -942,6 +942,86 @@ class EPUBFixer:
                     warning_str = ', '.join(kindle_warnings)
                     print_and_log(f"[cwa-kindle-epub-fixer] Note: {filename} uses {warning_str} (may render differently on Kindle)", log=self.manually_triggered)
 
+    def strip_legacy_amzn_markup(self):
+        """Remove legacy Amazon/mobi dual-format markup from HTML content.
+
+        Old versions of Calibre and Sigil (pre-2015) generated scene break
+        patterns with ``data-AmznRemoved`` attributes and ``imgmobionly`` /
+        ``nonmobi`` class pairs.  These were used to show an image on mobi7
+        readers and text on everything else.  Amazon's current Send to Kindle
+        service rejects EPUBs containing ``data-AmznRemoved`` with an E999
+        internal error.
+
+        This method replaces the entire dual-format element with its plain
+        text content so the visual appearance is preserved while removing
+        the attributes that trigger the rejection.
+        """
+        # Pattern: a container element holding an <img class="imgmobionly">
+        # followed by a <span class="nonmobi" data-AmznRemoved="mobi7">
+        # with text content.  We keep only the text.
+        amzn_pattern = re.compile(
+            r'<(?P<tag>p|div|span)'                    # opening tag
+            r'(?P<attrs>[^>]*)>'                        # any attributes
+            r'\s*<img[^>]*class="imgmobionly"[^>]*/>'   # mobi-only image
+            r'\s*<span[^>]*data-AmznRemoved="[^"]*"[^>]*>'  # nonmobi span
+            r'(?P<text>[^<]*)'                          # text content
+            r'</span>'                                  # close span
+            r'\s*</(?P=tag)>',                          # close container
+            re.IGNORECASE
+        )
+
+        # Also match standalone data-AmznRemoved attributes that may appear
+        # in other contexts (not just the dual-format scene break pattern).
+        standalone_attr_pattern = re.compile(
+            r'\s*data-AmznRemoved="[^"]*"',
+            re.IGNORECASE
+        )
+
+        total_replaced = 0
+        total_attrs_stripped = 0
+
+        for filename in list(self.files.keys()):
+            if not (filename.endswith('.html') or filename.endswith('.xhtml') or filename.endswith('.htm')):
+                continue
+
+            content = self.files[filename]
+            if not isinstance(content, str):
+                continue
+
+            new_content = content
+
+            # First pass: replace full dual-format scene break elements
+            replacements = amzn_pattern.findall(new_content)
+            if replacements:
+                new_content = amzn_pattern.sub(
+                    lambda m: f'<{m.group("tag")}{m.group("attrs")}>{m.group("text").strip()}</{m.group("tag")}>',
+                    new_content
+                )
+                total_replaced += len(replacements)
+
+            # Second pass: strip any remaining data-AmznRemoved attributes
+            remaining = standalone_attr_pattern.findall(new_content)
+            if remaining:
+                new_content = standalone_attr_pattern.sub('', new_content)
+                total_attrs_stripped += len(remaining)
+
+            if new_content != content:
+                self.files[filename] = new_content
+
+        if total_replaced:
+            print_and_log(
+                f"[cwa-kindle-epub-fixer] Replaced {total_replaced} legacy Amazon dual-format scene break(s)",
+                log=self.manually_triggered
+            )
+            self.fixed_problems.append(f"Replaced {total_replaced} legacy Amazon dual-format scene break(s)")
+
+        if total_attrs_stripped:
+            print_and_log(
+                f"[cwa-kindle-epub-fixer] Stripped {total_attrs_stripped} remaining data-AmznRemoved attribute(s)",
+                log=self.manually_triggered
+            )
+            self.fixed_problems.append(f"Stripped {total_attrs_stripped} data-AmznRemoved attribute(s)")
+
     def strip_amazon_identifiers(self):
         """Remove ASIN/Amazon identifiers and Calibre metadata from OPF file.
         
@@ -1104,6 +1184,8 @@ class EPUBFixer:
         self.fix_book_language(default_language, input_path)
         print_and_log("[cwa-kindle-epub-fixer] Checking for stray images...", log=self.manually_triggered)
         self.fix_stray_img()
+        print_and_log("[cwa-kindle-epub-fixer] Checking for legacy Amazon dual-format markup...", log=self.manually_triggered)
+        self.strip_legacy_amzn_markup()
 
         # Notify user and/or write to log
         self.export_issue_summary(input_path)
